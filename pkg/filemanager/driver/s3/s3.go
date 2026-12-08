@@ -387,6 +387,7 @@ func (handler *Driver) Token(ctx context.Context, uploadSession *fs.UploadSessio
 				ContentLength: aws.Int64(c.Length()),
 				UploadId:      res.UploadId,
 			})
+			signedReq.HTTPRequest.Header.Set("Content-Type", "application/octet-stream")
 
 			signedURL, err := signedReq.Presign(time.Until(uploadSession.Props.ExpireAt))
 			if err != nil {
@@ -407,6 +408,7 @@ func (handler *Driver) Token(ctx context.Context, uploadSession *fs.UploadSessio
 		Key:      &file.Props.SavePath,
 		UploadId: res.UploadId,
 	})
+	signedReq.HTTPRequest.Header.Set("Content-Type", "application/octet-stream")
 
 	signedURL, err := signedReq.Presign(time.Until(uploadSession.Props.ExpireAt))
 	if err != nil {
