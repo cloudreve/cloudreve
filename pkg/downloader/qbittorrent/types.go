@@ -62,3 +62,10 @@ type File struct {
 	Size         int64   `json:"size"`
 	Availability float64 `json:"availability"`
 }
+
+type addTorrentResponse struct {
+	SuccessCount    int      `json:"success_count"`
+	FailureCount    int      `json:"failure_count"`
+	PendingCount    int      `json:"pending_count"`
+	AddedTorrentIDs []string `json:"added_torrent_ids"`
+}

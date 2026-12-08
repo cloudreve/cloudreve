@@ -102,50 +102,67 @@ func (c *qbittorrentClient) SetFilesToDownload(ctx context.Context, handle *down
 }
 
 func (c *qbittorrentClient) Cancel(ctx context.Context, handle *downloader.TaskHandle) error {
-	buffer := bytes.Buffer{}
-	formWriter := multipart.NewWriter(&buffer)
-	_ = formWriter.WriteField("hashes", handle.Hash)
-	_ = formWriter.WriteField("deleteFiles", "true")
-
-	headers := http.Header{
-		"Content-Type": []string{formWriter.FormDataContentType()},
+	hashes := handle.Hash
+	if hashes == "" && handle.ID != "" {
+		torrents, err := c.torrentsByTag(ctx, crTagPrefix+handle.ID)
+		if err != nil {
+			return fmt.Errorf("failed to resolve task hash for tag %q: %w", crTagPrefix+handle.ID, err)
+		}
+		hashes = strings.Join(lo.FilterMap(torrents, func(item Torrent, _ int) (string, bool) {
+			return item.Hash, item.Hash != ""
+		}), "|")
 	}
 
-	_, err := c.request(ctx, http.MethodPost, "torrents/delete", buffer.String(), &headers)
-	if err != nil {
-		return fmt.Errorf("failed to cancel task with hash %q: %w", handle.Hash, err)
+	if hashes != "" {
+		buffer := bytes.Buffer{}
+		formWriter := multipart.NewWriter(&buffer)
+		_ = formWriter.WriteField("hashes", hashes)
+		_ = formWriter.WriteField("deleteFiles", "true")
+		_ = formWriter.Close()
+
+		headers := http.Header{
+			"Content-Type": []string{formWriter.FormDataContentType()},
+		}
+
+		_, err := c.request(ctx, http.MethodPost, "torrents/delete", buffer.String(), &headers)
+		if err != nil {
+			return fmt.Errorf("failed to cancel task with hash %q: %w", hashes, err)
+		}
 	}
 
-	// Delete tags
-	buffer = bytes.Buffer{}
-	formWriter = multipart.NewWriter(&buffer)
-	_ = formWriter.WriteField("tags", crTagPrefix+handle.ID)
+	if handle.ID != "" {
+		// Delete tags
+		buffer := bytes.Buffer{}
+		formWriter := multipart.NewWriter(&buffer)
+		_ = formWriter.WriteField("tags", crTagPrefix+handle.ID)
+		_ = formWriter.Close()
 
-	headers = http.Header{
-		"Content-Type": []string{formWriter.FormDataContentType()},
-	}
+		headers := http.Header{
+			"Content-Type": []string{formWriter.FormDataContentType()},
+		}
 
-	_, err = c.request(ctx, http.MethodPost, "torrents/deleteTags", buffer.String(), &headers)
-	if err != nil {
-		return fmt.Errorf("failed to delete tag with id %q: %w", handle.ID, err)
+		_, err := c.request(ctx, http.MethodPost, "torrents/deleteTags", buffer.String(), &headers)
+		if err != nil {
+			return fmt.Errorf("failed to delete tag with id %q: %w", handle.ID, err)
+		}
 	}
 
 	return nil
 }
 
-func (c *qbittorrentClient) Info(ctx context.Context, handle *downloader.TaskHandle) (*downloader.TaskStatus, error) {
+func (c *qbittorrentClient) torrentsByTag(ctx context.Context, tag string) ([]Torrent, error) {
 	buffer := bytes.Buffer{}
 	formWriter := multipart.NewWriter(&buffer)
-	_ = formWriter.WriteField("tag", crTagPrefix+handle.ID)
+	_ = formWriter.WriteField("tag", tag)
+	_ = formWriter.Close()
 
 	headers := http.Header{
 		"Content-Type": []string{formWriter.FormDataContentType()},
 	}
 
-	// Get task info
 	resp, err := c.request(ctx, http.MethodPost, "torrents/info", buffer.String(), &headers)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get task info with tag %q: %w", crTagPrefix+handle.ID, err)
+		return nil, fmt.Errorf("failed to get task info with tag %q: %w", tag, err)
 	}
 
 	var torrents []Torrent
@@ -153,19 +170,30 @@ func (c *qbittorrentClient) Info(ctx context.Context, handle *downloader.TaskHan
 		return nil, fmt.Errorf("failed to unmarshal info response: %w", err)
 	}
 
+	return torrents, nil
+}
+
+func (c *qbittorrentClient) Info(ctx context.Context, handle *downloader.TaskHandle) (*downloader.TaskStatus, error) {
+	// Get task info
+	torrents, err := c.torrentsByTag(ctx, crTagPrefix+handle.ID)
+	if err != nil {
+		return nil, err
+	}
+
 	if len(torrents) == 0 {
 		return nil, fmt.Errorf("no torrent under tag %q: %w", crTagPrefix+handle.ID, downloader.ErrTaskNotFount)
 	}
 
 	// Get file info
-	buffer = bytes.Buffer{}
-	formWriter = multipart.NewWriter(&buffer)
+	buffer := bytes.Buffer{}
+	formWriter := multipart.NewWriter(&buffer)
 	_ = formWriter.WriteField("hash", torrents[0].Hash)
-	headers = http.Header{
+	_ = formWriter.Close()
+	headers := http.Header{
 		"Content-Type": []string{formWriter.FormDataContentType()},
 	}
 
-	resp, err = c.request(ctx, http.MethodPost, "torrents/files", buffer.String(), &headers)
+	resp, err := c.request(ctx, http.MethodPost, "torrents/files", buffer.String(), &headers)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get torrent files with hash %q: %w", torrents[0].Hash, err)
 	}
@@ -189,7 +217,7 @@ func (c *qbittorrentClient) Info(ctx context.Context, handle *downloader.TaskHan
 	// Combining and converting all info
 	state := downloader.StatusDownloading
 	switch torrents[0].State {
-	case "downloading", "pausedDL", "allocating", "metaDL", "queuedDL", "stalledDL", "checkingDL", "forcedDL", "checkingResumeData", "moving", "forcedMetaDL":
+	case "downloading", "pausedDL", "stoppedDL", "allocating", "metaDL", "queuedDL", "stalledDL", "checkingDL", "forcedDL", "checkingResumeData", "moving", "forcedMetaDL":
 		state = downloader.StatusDownloading
 	case "uploading", "queuedUP", "stalledUP", "checkingUP", "forcedUP":
 		state = downloader.StatusSeeding
@@ -282,6 +310,7 @@ func (c *qbittorrentClient) CreateTask(ctx context.Context, url string, options 
 			_ = formWriter.WriteField(k, fmt.Sprintf(downloadOptionFormatTypes[k], v))
 		}
 	}
+	_ = formWriter.Close()
 
 	// Send request
 	headers := http.Header{
@@ -293,13 +322,28 @@ func (c *qbittorrentClient) CreateTask(ctx context.Context, url string, options 
 		return nil, fmt.Errorf("create task qbittorrent failed: %w", err)
 	}
 
-	if resp != successResponse {
-		return nil, fmt.Errorf("create task qbittorrent failed: %s", resp)
+	handle := &downloader.TaskHandle{
+		ID: guid.String(),
 	}
 
-	return &downloader.TaskHandle{
-		ID: guid.String(),
-	}, nil
+	// qBittorrent <= 5.1.4 responds with plain text "Ok."
+	trimmed := strings.TrimSpace(resp)
+	if trimmed == successResponse {
+		return handle, nil
+	}
+
+	// qBittorrent >= 5.2.0 responds with JSON counts and added_torrent_ids (200 or 202)
+	var addResp addTorrentResponse
+	if err := json.Unmarshal([]byte(trimmed), &addResp); err == nil {
+		if addResp.SuccessCount > 0 || addResp.PendingCount > 0 {
+			if len(addResp.AddedTorrentIDs) > 0 && addResp.AddedTorrentIDs[0] != "" {
+				handle.Hash = addResp.AddedTorrentIDs[0]
+			}
+			return handle, nil
+		}
+	}
+
+	return nil, fmt.Errorf("create task qbittorrent failed: %s", resp)
 }
 
 func (c *qbittorrentClient) setFilePriority(ctx context.Context, hash string, priority int, id ...int) error {
@@ -311,6 +355,7 @@ func (c *qbittorrentClient) setFilePriority(ctx context.Context, hash string, pr
 			return fmt.Sprintf("%d", item)
 		}), "|"))
 	_ = formWriter.WriteField("priority", fmt.Sprintf("%d", priority))
+	_ = formWriter.Close()
 
 	headers := http.Header{
 		"Content-Type": []string{formWriter.FormDataContentType()},
@@ -337,25 +382,43 @@ func (c *qbittorrentClient) login(ctx context.Context) error {
 	form := url.Values{}
 	form.Add("username", c.options.User)
 	form.Add("password", c.options.Password)
-	res, err := c.c.Request(http.MethodPost, "auth/login",
+	res := c.c.Request(http.MethodPost, "auth/login",
 		strings.NewReader(form.Encode()),
 		request.WithContext(ctx),
 		request.WithHeader(http.Header{
 			"Content-Type": []string{"application/x-www-form-urlencoded"},
 		}),
-	).CheckHTTPResponse(http.StatusOK).GetResponse()
+	)
+	if res.Err != nil {
+		return fmt.Errorf("login request failed: %w", res.Err)
+	}
+
+	body, err := res.GetResponse()
 	if err != nil {
-		return fmt.Errorf("login failed with unexpected status code: %w", err)
+		return fmt.Errorf("failed reading login response: %w", err)
 	}
 
-	if res != successResponse {
-		return fmt.Errorf("login failed with response: %s, possibly inccorrect credential is provided", res)
+	switch res.Response.StatusCode {
+	case http.StatusNoContent:
+		return nil
+	case http.StatusOK:
+		trimmed := strings.TrimSpace(body)
+		if trimmed == successResponse || trimmed == "" {
+			return nil
+		}
+		return fmt.Errorf("login failed with response: %s, possibly incorrect credential is provided", body)
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf("login failed with status code %d: %s, possibly incorrect credential is provided", res.Response.StatusCode, body)
+	default:
+		return fmt.Errorf("login failed with unexpected status code: %d, content: %s", res.Response.StatusCode, body)
 	}
-
-	return nil
 }
 
 func (c *qbittorrentClient) request(ctx context.Context, method, path string, body string, headers *http.Header) (string, error) {
+	return c.doRequest(ctx, method, path, body, headers, true)
+}
+
+func (c *qbittorrentClient) doRequest(ctx context.Context, method, path string, body string, headers *http.Header, allowRetry bool) (string, error) {
 	opts := []request.Option{
 		request.WithContext(ctx),
 	}
@@ -372,21 +435,30 @@ func (c *qbittorrentClient) request(ctx context.Context, method, path string, bo
 
 	switch res.Response.StatusCode {
 	case http.StatusForbidden:
+		content, _ := res.GetResponse()
+		if !allowRetry {
+			return "", fmt.Errorf("unexpected status code: %d, content: %s", res.Response.StatusCode, content)
+		}
+
 		c.l.Info("QBittorrent cookie expired, sending login request...")
 		if err := c.login(ctx); err != nil {
 			return "", fmt.Errorf("login failed: %w", err)
 		}
 
-		return c.request(ctx, method, path, body, headers)
+		return c.doRequest(ctx, method, path, body, headers, false)
 
-	case http.StatusOK:
+	case http.StatusOK, http.StatusAccepted:
 		respContent, err := res.GetResponse()
 		if err != nil {
 			return "", fmt.Errorf("failed reading response: %w", err)
 		}
 
 		return respContent, nil
+	case http.StatusNoContent:
+		_, _ = res.GetResponse()
+		return "", nil
 	case http.StatusUnsupportedMediaType:
+		_, _ = res.GetResponse()
 		return "", fmt.Errorf("invalid torrent file")
 	default:
 		content, _ := res.GetResponse()
