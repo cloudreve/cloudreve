@@ -207,24 +207,55 @@ func (m *manager) Delete(ctx context.Context, path []*fs.URI, opts ...fs.Option)
 		return m.SoftDelete(ctx, path...)
 	}
 
-	staleEntities, indexDiff, err := m.fs.Delete(ctx, path, fs.WithUnlinkOnly(o.UnlinkOnly), fs.WithSysSkipSoftDelete(o.SysSkipSoftDelete))
+	ftsEnabled := m.dep.SettingProvider().FTSEnabled(ctx)
+	onBatch := func(batchCtx context.Context, staleEntityIDs []int, deletedFileIDs []int) error {
+		if len(staleEntityIDs) > 0 {
+			m.l.Debug("Queueing %d stale entities for recycling", len(staleEntityIDs))
+			for _, chunk := range lo.Chunk(staleEntityIDs, staleEntityRecycleBatchSize) {
+				t, err := newExplicitEntityRecycleTask(batchCtx, chunk)
+				if err != nil {
+					return fmt.Errorf("failed to create explicit entity recycle task: %w", err)
+				}
+
+				if err := m.dep.EntityRecycleQueue(batchCtx).QueueTask(batchCtx, t); err != nil {
+					return fmt.Errorf("failed to queue explicit entity recycle task: %w", err)
+				}
+			}
+		}
+
+		if ftsEnabled && len(deletedFileIDs) > 0 {
+			m.processIndexDiff(batchCtx, &fs.IndexDiff{
+				IndexToDelete: deletedFileIDs,
+			})
+		}
+		return nil
+	}
+
+	staleEntities, indexDiff, err := m.fs.Delete(ctx, path,
+		fs.WithUnlinkOnly(o.UnlinkOnly),
+		fs.WithSysSkipSoftDelete(o.SysSkipSoftDelete),
+		dbfs.WithDeleteBatchCallback(onBatch),
+	)
 	if err != nil {
 		return err
 	}
 
-	m.l.Debug("New stale entities: %v", staleEntities)
+	m.l.Debug("New stale entities count: %d", len(staleEntities))
 
-	// Delete stale entities
+	// Fallback when delete ran inside an outer transaction without streaming callbacks.
 	if len(staleEntities) > 0 {
-		t, err := newExplicitEntityRecycleTask(ctx, lo.Map(staleEntities, func(entity fs.Entity, index int) int {
+		entityIDs := lo.Map(staleEntities, func(entity fs.Entity, index int) int {
 			return entity.ID()
-		}))
-		if err != nil {
-			return fmt.Errorf("failed to create explicit entity recycle task: %w", err)
-		}
+		})
+		for _, chunk := range lo.Chunk(entityIDs, staleEntityRecycleBatchSize) {
+			t, err := newExplicitEntityRecycleTask(ctx, chunk)
+			if err != nil {
+				return fmt.Errorf("failed to create explicit entity recycle task: %w", err)
+			}
 
-		if err := m.dep.EntityRecycleQueue(ctx).QueueTask(ctx, t); err != nil {
-			return fmt.Errorf("failed to queue explicit entity recycle task: %w", err)
+			if err := m.dep.EntityRecycleQueue(ctx).QueueTask(ctx, t); err != nil {
+				return fmt.Errorf("failed to queue explicit entity recycle task: %w", err)
+			}
 		}
 	}
 

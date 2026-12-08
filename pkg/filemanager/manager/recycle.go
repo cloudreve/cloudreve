@@ -186,13 +186,59 @@ func (m *EntityRecycleRoutineTask) Do(ctx context.Context) (task.Status, error) 
 	return task.StatusCompleted, nil
 }
 
+const (
+	staleEntityRecycleBatchSize = 500
+)
+
 // RecycleEntities delete given entities. If the ID list is empty, it will walk through
-// all stale entities in DB.
+// all stale entities in DB in bounded batches.
 func (m *manager) RecycleEntities(ctx context.Context, force bool, entityIDs ...int) error {
 	ae := serializer.NewAggregateError()
-	entities, err := m.fs.StaleEntities(ctx, entityIDs...)
-	if err != nil {
-		return fmt.Errorf("failed to get entities: %w", err)
+
+	if len(entityIDs) > 0 {
+		for _, idChunk := range lo.Chunk(entityIDs, staleEntityRecycleBatchSize) {
+			entities, err := m.fs.StaleEntities(ctx, idChunk...)
+			if err != nil {
+				return fmt.Errorf("failed to get entities: %w", err)
+			}
+			if err := m.recycleEntityBatch(ctx, force, entities, ae); err != nil {
+				return err
+			}
+		}
+		return ae.Aggregate()
+	}
+
+	fc := m.dep.FileClient()
+	afterID := 0
+	for {
+		rawEntities, err := fc.ListStaleEntitiesBatch(ctx, afterID, staleEntityRecycleBatchSize)
+		if err != nil {
+			return fmt.Errorf("failed to get stale entities batch: %w", err)
+		}
+		if len(rawEntities) == 0 {
+			break
+		}
+
+		afterID = rawEntities[len(rawEntities)-1].ID
+		entities := make([]fs.Entity, len(rawEntities))
+		for i, e := range rawEntities {
+			entities[i] = fs.NewEntity(e)
+		}
+		if err := m.recycleEntityBatch(ctx, force, entities, ae); err != nil {
+			return err
+		}
+
+		if len(rawEntities) < staleEntityRecycleBatchSize {
+			break
+		}
+	}
+
+	return ae.Aggregate()
+}
+
+func (m *manager) recycleEntityBatch(ctx context.Context, force bool, entities []fs.Entity, ae *serializer.AggregateError) error {
+	if len(entities) == 0 {
+		return nil
 	}
 
 	// Group entities by policy ID
@@ -201,9 +247,9 @@ func (m *manager) RecycleEntities(ctx context.Context, force bool, entityIDs ...
 	})
 
 	// Delete entity in each group in batch
-	for _, entities := range entityGroup {
-		entityChunk := lo.Chunk(entities, 100)
-		m.l.Info("Recycling %d entities in %d batches", len(entities), len(entityChunk))
+	for _, policyEntities := range entityGroup {
+		entityChunk := lo.Chunk(policyEntities, 100)
+		m.l.Info("Recycling %d entities in %d batches", len(policyEntities), len(entityChunk))
 
 		for batch, chunk := range entityChunk {
 			m.l.Info("Start to recycle batch #%d, %d entities", batch, len(chunk))
@@ -267,25 +313,29 @@ func (m *manager) RecycleEntities(ctx context.Context, force bool, entityIDs ...
 				return entity.ID(), force
 			})
 
+			if len(successEntities) == 0 {
+				continue
+			}
+
 			// Remove entities from DB
-			fc, tx, ctx, err := inventory.WithTx(ctx, m.dep.FileClient())
+			fc, tx, txCtx, err := inventory.WithTx(ctx, m.dep.FileClient())
 			if err != nil {
 				return fmt.Errorf("failed to start transaction: %w", err)
 			}
-			storageReduced, err := fc.RemoveEntitiesByID(ctx, successEntities...)
+			storageReduced, err := fc.RemoveEntitiesByID(txCtx, successEntities...)
 			if err != nil {
 				_ = inventory.Rollback(tx)
 				return fmt.Errorf("failed to remove entities from DB: %w", err)
 			}
 
 			tx.AppendStorageDiff(storageReduced)
-			if err := inventory.CommitWithStorageDiff(ctx, tx, m.l, m.dep.UserClient()); err != nil {
+			if err := inventory.CommitWithStorageDiff(txCtx, tx, m.l, m.dep.UserClient()); err != nil {
 				return fmt.Errorf("failed to commit delete change: %w", err)
 			}
 		}
 	}
 
-	return ae.Aggregate()
+	return nil
 }
 
 const (
@@ -303,11 +353,13 @@ func CronCollectTrashBin(ctx context.Context) {
 	}
 
 	fm := NewFileManager(dep, inventory.UserFromContext(ctx)).(*manager)
+	defer fm.Recycle()
 	pageSize := dep.SettingProvider().DBFS(ctx).MaxPageSize
 	batch := 0
+	token := ""
 	expiredFiles := make([]fs.File, 0)
 	for {
-		res, err := fm.fs.AllFilesInTrashBin(ctx, fs.WithPageSize(pageSize))
+		res, err := fm.fs.AllFilesInTrashBin(ctx, fs.WithPageSize(pageSize), dbfs.WithCursorPagination(token))
 		if err != nil {
 			l.Error("Failed to get files in trash bin: %s", err)
 			return
@@ -342,6 +394,7 @@ func CronCollectTrashBin(ctx context.Context) {
 			break
 		}
 
+		token = res.Pagination.NextPageToken
 		batch++
 	}
 }
@@ -370,6 +423,7 @@ func collectTrashBin(ctx context.Context, files []fs.File, dep dependency.Dep, l
 		}), fs.WithSkipSoftDelete(true)); err != nil {
 			l.Error("Failed to delete files for user %d: %s", uid, err)
 		}
+		fm.Recycle()
 	}
 }
 

@@ -1,10 +1,16 @@
 package dbfs
 
 import (
+	"context"
+
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
 )
+
+// DeleteBatchCallback is invoked after each committed delete batch with
+// newly orphaned entity IDs and deleted file IDs from that batch.
+type DeleteBatchCallback func(ctx context.Context, staleEntityIDs []int, deletedFileIDs []int) error
 
 type dbfsOption struct {
 	*fs.FsOption
@@ -25,6 +31,7 @@ type dbfsOption struct {
 	isSymbolicLink             bool
 	noChainedCreation          bool
 	streamListResponseCallback func(parent fs.File, file []fs.File)
+	deleteBatchCallback        DeleteBatchCallback
 	ancestor                   *File
 	notRoot                    bool
 	encryptMetadata            *types.EncryptMetadata
@@ -149,6 +156,15 @@ func WithFileShareIfOwned() fs.Option {
 func WithStreamListResponseCallback(callback func(parent fs.File, file []fs.File)) fs.Option {
 	return optionFunc(func(o *dbfsOption) {
 		o.streamListResponseCallback = callback
+	})
+}
+
+// WithDeleteBatchCallback registers a callback invoked after each committed
+// delete batch so callers can enqueue entity recycling / FTS deletion
+// incrementally with bounded memory instead of accumulating the entire subtree.
+func WithDeleteBatchCallback(callback DeleteBatchCallback) fs.Option {
+	return optionFunc(func(o *dbfsOption) {
+		o.deleteBatchCallback = callback
 	})
 }
 

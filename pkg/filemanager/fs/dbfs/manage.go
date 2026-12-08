@@ -342,7 +342,6 @@ func (f *DBFS) Delete(ctx context.Context, path []*fs.URI, opts ...fs.Option) ([
 
 	ae := serializer.NewAggregateError()
 	fileNavGroup := make(map[Navigator][]*File)
-	ctx = context.WithValue(ctx, inventory.LoadFileEntity{}, true)
 
 	for _, p := range path {
 		// Get navigator
@@ -390,23 +389,16 @@ func (f *DBFS) Delete(ctx context.Context, path []*fs.URI, opts ...fs.Option) ([
 		return nil, nil, err
 	}
 
-	fc, tx, ctx, err := inventory.WithTx(ctx, f.fileClient)
+	// Delete targets bottom-up in bounded batches
+	newStaleEntities, indexToDelete, err := f.deleteFiles(ctx, targets, opt, o.deleteBatchCallback)
 	if err != nil {
-		return nil, nil, serializer.NewError(serializer.CodeDBError, "Failed to start transaction", err)
+		return nil, nil, err
 	}
 
-	// Delete targets
-	newStaleEntities, storageDiff, indexToDelete, err := f.deleteFiles(ctx, fileNavGroup, fc, opt)
-	if err != nil {
-		_ = inventory.Rollback(tx)
-		return nil, nil, serializer.NewError(serializer.CodeDBError, "failed to delete files", err)
-	}
-
-	tx.AppendStorageDiff(storageDiff)
-	if err := inventory.CommitWithStorageDiff(ctx, tx, f.l, f.userClient); err != nil {
-		return nil, nil, serializer.NewError(serializer.CodeDBError, "Failed to commit delete change", err)
-	}
 	f.emitFileDeleted(ctx, targets...)
+	if o.deleteBatchCallback != nil && !inventory.InTransaction(ctx) {
+		return nil, nil, ae.Aggregate()
+	}
 	return newStaleEntities, &fs.IndexDiff{
 		IndexToDelete: indexToDelete,
 	}, ae.Aggregate()
@@ -820,48 +812,195 @@ func (f *DBFS) setCurrentVersion(ctx context.Context, target *File, versionId in
 	return nil
 }
 
-func (f *DBFS) deleteFiles(ctx context.Context, targets map[Navigator][]*File, fc inventory.FileClient, opt *types.EntityProps) ([]fs.Entity, inventory.StorageDiff, []int, error) {
+var (
+	deleteBatchSize    = 2000
+	deleteDirBatchSize = 500
+)
+
+type deleteDirFrame struct {
+	dirs    []inventory.FileDeleteNode
+	afterID int
+	done    bool
+}
+
+func (f *DBFS) deleteFiles(ctx context.Context, targets []*File, opt *types.EntityProps, onBatch DeleteBatchCallback) ([]fs.Entity, []int, error) {
 	if f.user.Edges.Group == nil {
-		return nil, nil, nil, fmt.Errorf("user group not loaded")
+		return nil, nil, fmt.Errorf("user group not loaded")
 	}
-	allStaleEntities := make([]fs.Entity, 0, len(targets))
-	storageDiff := make(inventory.StorageDiff)
-	indexToDelete := make([]int, 0)
-	for n, files := range targets {
-		// Let navigator use tx
-		reset, err := n.FollowTx(ctx)
-		if err != nil {
-			return nil, nil, nil, err
-		}
 
-		defer reset()
+	batchSize := max(deleteBatchSize, 1)
+	dirBatchSize := max(deleteDirBatchSize, 1)
+	streamCallback := onBatch != nil && !inventory.InTransaction(ctx)
 
-		// List all files to be deleted
-		toBeDeletedFiles := make([]*File, 0, len(files))
-		if err := n.Walk(ctx, files, intsets.MaxInt, intsets.MaxInt, func(targets []*File, level int) error {
-			toBeDeletedFiles = append(toBeDeletedFiles, targets...)
-			indexToDelete = append(indexToDelete, lo.Map(targets, func(item *File, index int) int {
-				return item.ID()
-			})...)
+	var (
+		allStaleEntityIDs []int
+		indexToDelete     []int
+		pending           = make([]inventory.FileDeleteNode, 0, batchSize)
+	)
+
+	flush := func(nodes []inventory.FileDeleteNode) error {
+		if len(nodes) == 0 {
 			return nil
-		}); err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to walk files: %w", err)
 		}
 
-		// Delete files
-		staleEntities, diff, err := fc.Delete(ctx, lo.Map(toBeDeletedFiles, func(item *File, index int) *ent.File {
-			return item.Model
-		}), opt)
+		fc, tx, txCtx, err := inventory.WithTx(ctx, f.fileClient)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to delete files: %w", err)
+			return serializer.NewError(serializer.CodeDBError, "Failed to start transaction", err)
 		}
-		storageDiff.Merge(diff)
-		allStaleEntities = append(allStaleEntities, lo.Map(staleEntities, func(item *ent.Entity, index int) fs.Entity {
-			return fs.NewEntity(item)
-		})...)
+
+		staleEntityIDs, storageDiff, err := fc.DeleteNodes(txCtx, nodes, opt)
+		if err != nil {
+			_ = inventory.Rollback(tx)
+			return serializer.NewError(serializer.CodeDBError, "failed to delete files", err)
+		}
+
+		tx.AppendStorageDiff(storageDiff)
+		if err := inventory.CommitWithStorageDiff(txCtx, tx, f.l, f.userClient); err != nil {
+			return serializer.NewError(serializer.CodeDBError, "Failed to commit delete change", err)
+		}
+
+		if streamCallback {
+			deletedFileIDs := make([]int, len(nodes))
+			for i, n := range nodes {
+				deletedFileIDs[i] = n.ID
+			}
+			if err := onBatch(ctx, staleEntityIDs, deletedFileIDs); err != nil {
+				return err
+			}
+		} else {
+			allStaleEntityIDs = append(allStaleEntityIDs, staleEntityIDs...)
+			for _, n := range nodes {
+				indexToDelete = append(indexToDelete, n.ID)
+			}
+		}
+
+		return nil
 	}
 
-	return allStaleEntities, storageDiff, indexToDelete, nil
+	appendPending := func(nodes ...inventory.FileDeleteNode) error {
+		for _, n := range nodes {
+			pending = append(pending, n)
+			if len(pending) >= batchSize {
+				if err := flush(pending); err != nil {
+					return err
+				}
+				pending = pending[:0]
+			}
+		}
+		return nil
+	}
+
+	// Partition targets into leaf nodes (files and symbolic folders) and
+	// non-symbolic folders whose descendants are deleted bottom-up so
+	// interrupting mid-way never orphans children as top-level trash items.
+	topDirs := make([]inventory.FileDeleteNode, 0)
+	for _, t := range targets {
+		node := inventory.FileDeleteNode{
+			ID:         t.Model.ID,
+			OwnerID:    t.Model.OwnerID,
+			Type:       t.Model.Type,
+			IsSymbolic: t.IsSymbolic(),
+		}
+		if node.Type == int(types.FileTypeFolder) && !node.IsSymbolic {
+			topDirs = append(topDirs, node)
+		} else {
+			if err := appendPending(node); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+
+	stack := make([]deleteDirFrame, 0)
+	pushDirChunks := func(dirs []inventory.FileDeleteNode) {
+		chunks := lo.Chunk(dirs, dirBatchSize)
+		for i := len(chunks) - 1; i >= 0; i-- {
+			stack = append(stack, deleteDirFrame{dirs: chunks[i]})
+		}
+	}
+	pushDirChunks(topDirs)
+
+	listClient := f.fileClient
+	if inventory.InTransaction(ctx) {
+		listClient, _ = inventory.InheritTx(ctx, f.fileClient)
+	}
+
+	for len(stack) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+
+		top := &stack[len(stack)-1]
+		if top.done {
+			dirs := top.dirs
+			stack = stack[:len(stack)-1]
+			if err := appendPending(dirs...); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+
+		parentIDs := make([]int, len(top.dirs))
+		for i, d := range top.dirs {
+			parentIDs[i] = d.ID
+		}
+
+		children, err := listClient.ListChildrenForDelete(ctx, parentIDs, top.afterID, batchSize)
+		if err != nil {
+			return nil, nil, serializer.NewError(serializer.CodeDBError, "Failed to list children", err)
+		}
+
+		if len(children) < batchSize {
+			top.done = true
+		} else {
+			top.afterID = children[len(children)-1].ID
+		}
+
+		childDirs := make([]inventory.FileDeleteNode, 0)
+		for _, child := range children {
+			if child.Type == int(types.FileTypeFolder) && !child.IsSymbolic {
+				childDirs = append(childDirs, child)
+			} else {
+				if err := appendPending(child); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+
+		if len(childDirs) > 0 {
+			pushDirChunks(childDirs)
+		} else if top.done {
+			dirs := top.dirs
+			stack = stack[:len(stack)-1]
+			if err := appendPending(dirs...); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+
+	if err := flush(pending); err != nil {
+		return nil, nil, err
+	}
+
+	if streamCallback {
+		return nil, nil, nil
+	}
+
+	staleEntities := make([]fs.Entity, 0, len(allStaleEntityIDs))
+	if len(allStaleEntityIDs) > 0 {
+		staleClient := f.fileClient
+		if inventory.InTransaction(ctx) {
+			staleClient, _ = inventory.InheritTx(ctx, f.fileClient)
+		}
+		entities, err := staleClient.StaleEntities(ctx, allStaleEntityIDs...)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to load stale entities: %w", err)
+		}
+		for _, e := range entities {
+			staleEntities = append(staleEntities, fs.NewEntity(e))
+		}
+	}
+
+	return staleEntities, indexToDelete, nil
 }
 
 func (f *DBFS) copyFiles(ctx context.Context, targets map[Navigator][]*File, destination *File, fc inventory.FileClient) (map[int]*ent.File, inventory.StorageDiff, *fs.IndexDiff, error) {
