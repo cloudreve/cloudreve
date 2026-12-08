@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -417,6 +418,10 @@ func (handler *Driver) Source(ctx context.Context, e fs.Entity, args *driver.Get
 		return "", err
 	}
 
+	if args.HTTPMethod() == http.MethodHead {
+		return handler.signSourceURL(ctx, e.Source(), args.Expire, &oss.HeadObjectRequest{}, false)
+	}
+
 	// 添加各项设置
 	req := &oss.GetObjectRequest{}
 	if args.IsDownload {
@@ -443,7 +448,7 @@ func (handler *Driver) Source(ctx context.Context, e fs.Entity, args *driver.Get
 	return handler.signSourceURL(ctx, e.Source(), args.Expire, req, false)
 }
 
-func (handler *Driver) signSourceURL(ctx context.Context, path string, expire *time.Time, req *oss.GetObjectRequest, forceSign bool) (string, error) {
+func (handler *Driver) signSourceURL(ctx context.Context, path string, expire *time.Time, req any, forceSign bool) (string, error) {
 	// V4 Sign 最大过期时间为7天
 	ttl := maxSignTTL
 	if expire != nil {
@@ -453,12 +458,27 @@ func (handler *Driver) signSourceURL(ctx context.Context, path string, expire *t
 		}
 	}
 
-	if req == nil {
-		req = &oss.GetObjectRequest{}
+	switch r := req.(type) {
+	case nil:
+		req = &oss.GetObjectRequest{
+			Bucket: &handler.policy.BucketName,
+			Key:    &path,
+		}
+	case *oss.GetObjectRequest:
+		if r == nil {
+			r = &oss.GetObjectRequest{}
+			req = r
+		}
+		r.Bucket = &handler.policy.BucketName
+		r.Key = &path
+	case *oss.HeadObjectRequest:
+		if r == nil {
+			r = &oss.HeadObjectRequest{}
+			req = r
+		}
+		r.Bucket = &handler.policy.BucketName
+		r.Key = &path
 	}
-
-	req.Bucket = &handler.policy.BucketName
-	req.Key = &path
 
 	// signedURL, err := handler.client.Presign(path, oss.HTTPGet, ttl, options...)
 	result, err := handler.client.Presign(ctx, req, oss.PresignExpires(ttl))

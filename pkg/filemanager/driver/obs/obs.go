@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -364,11 +365,34 @@ func (d *Driver) Thumb(ctx context.Context, expire *time.Time, ext string, e fs.
 }
 
 func (d *Driver) Source(ctx context.Context, e fs.Entity, args *driver.GetSourceArgs) (string, error) {
+	method := obs.HttpMethodGet
 	params := make(map[string]string)
-	if args.IsDownload {
-		encodedFilename := url.PathEscape(args.DisplayName)
-		params["response-content-disposition"] = fmt.Sprintf("attachment; filename=\"%s\"; filename*=UTF-8''%s",
-			args.DisplayName, encodedFilename)
+
+	if args.HTTPMethod() == http.MethodHead {
+		method = obs.HttpMethodHead
+	} else {
+		if args.IsDownload {
+			encodedFilename := url.PathEscape(args.DisplayName)
+			params["response-content-disposition"] = fmt.Sprintf("attachment; filename=\"%s\"; filename*=UTF-8''%s",
+				args.DisplayName, encodedFilename)
+		}
+
+		if args.Speed > 0 {
+			// Byte 转换为 bit
+			args.Speed *= 8
+
+			// OSS对速度值有范围限制
+			if args.Speed < 819200 {
+				args.Speed = 819200
+			}
+			if args.Speed > 838860800 {
+				args.Speed = 838860800
+			}
+		}
+
+		if args.Speed > 0 {
+			params[trafficLimitHeader] = strconv.FormatInt(args.Speed, 10)
+		}
 	}
 
 	expires := 86400 * 265 * 20
@@ -376,25 +400,8 @@ func (d *Driver) Source(ctx context.Context, e fs.Entity, args *driver.GetSource
 		expires = int(time.Until(*args.Expire).Seconds())
 	}
 
-	if args.Speed > 0 {
-		// Byte 转换为 bit
-		args.Speed *= 8
-
-		// OSS对速度值有范围限制
-		if args.Speed < 819200 {
-			args.Speed = 819200
-		}
-		if args.Speed > 838860800 {
-			args.Speed = 838860800
-		}
-	}
-
-	if args.Speed > 0 {
-		params[trafficLimitHeader] = strconv.FormatInt(args.Speed, 10)
-	}
-
 	return d.signSourceURL(&obs.CreateSignedUrlInput{
-		Method:      obs.HttpMethodGet,
+		Method:      method,
 		Bucket:      d.policy.BucketName,
 		Key:         e.Source(),
 		Expires:     expires,

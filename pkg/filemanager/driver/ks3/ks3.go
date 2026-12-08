@@ -8,6 +8,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws/request"
 
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -347,8 +348,11 @@ func (handler *Driver) Thumb(ctx context.Context, expire *time.Time, ext string,
 
 // Source 获取文件外链
 func (handler *Driver) Source(ctx context.Context, e fs.Entity, args *driver.GetSourceArgs) (string, error) {
+	httpMethod := s3.GET
 	var contentDescription *string
-	if args.IsDownload {
+	if args.HTTPMethod() == http.MethodHead {
+		httpMethod = s3.HEAD
+	} else if args.IsDownload {
 		encodedFilename := url.PathEscape(args.DisplayName)
 		contentDescription = aws.String(fmt.Sprintf(`attachment; filename=%s`, encodedFilename))
 	}
@@ -362,7 +366,7 @@ func (handler *Driver) Source(ctx context.Context, e fs.Entity, args *driver.Get
 	}
 
 	downloadUrl, err := handler.svc.GeneratePresignedUrl(&s3.GeneratePresignedUrlInput{
-		HTTPMethod:                 s3.GET,                     // 请求方法
+		HTTPMethod:                 httpMethod,                 // 请求方法
 		Bucket:                     &handler.policy.BucketName, // 存储空间名称
 		Key:                        aws.String(e.Source()),     // 对象的key
 		Expires:                    ttl,                        // 过期时间，转换为秒数

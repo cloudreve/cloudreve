@@ -367,7 +367,11 @@ func handleGetHeadPost(c *gin.Context, user *ent.User, fm manager.FileManager) (
 	} else {
 		settings := dependency.FromContext(c).SettingProvider()
 		expire := time.Now().Add(settings.EntityUrlValidDuration(c))
-		src, err := es.Url(c, entitysource.WithExpire(&expire))
+		method := http.MethodGet
+		if c.Request.Method == http.MethodHead {
+			method = http.MethodHead
+		}
+		src, err := es.Url(c, entitysource.WithExpire(&expire), entitysource.WithMethod(method))
 		if err != nil {
 			return purposeStatusCodeFromError(err), err
 		}

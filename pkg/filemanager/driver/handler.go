@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"encoding/gob"
+	"net/http"
 	"os"
 	"time"
 
@@ -38,6 +39,7 @@ type (
 		IsDownload  bool
 		Speed       int64
 		DisplayName string
+		Method      string
 	}
 
 	// Handler 存储策略适配器
@@ -125,6 +127,14 @@ type ForceUsePublicEndpointCtx struct{}
 // WithForcePublicEndpoint sets the context to force using public endpoint for supported storage policies.
 func WithForcePublicEndpoint(ctx context.Context, value bool) context.Context {
 	return context.WithValue(ctx, ForceUsePublicEndpointCtx{}, value)
+}
+
+// HTTPMethod returns the HTTP method used for signing source URLs, defaulting to GET.
+func (a *GetSourceArgs) HTTPMethod() string {
+	if a != nil && a.Method != "" {
+		return a.Method
+	}
+	return http.MethodGet
 }
 
 func init() {

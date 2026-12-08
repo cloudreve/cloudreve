@@ -85,6 +85,7 @@ type EntitySourceOptions struct {
 	Ctx                context.Context
 	IsThumb            bool
 	DisableCryptor     bool
+	Method             string
 }
 
 type EntityUrl struct {
@@ -150,6 +151,13 @@ func WithThumb(isThumb bool) EntitySourceOption {
 func WithDisableCryptor() EntitySourceOption {
 	return EntitySourceOptionFunc(func(option any) {
 		option.(*EntitySourceOptions).DisableCryptor = true
+	})
+}
+
+// WithMethod sets the HTTP method used when signing source URLs (e.g. GET, HEAD).
+func WithMethod(method string) EntitySourceOption {
+	return EntitySourceOptionFunc(func(option any) {
+		option.(*EntitySourceOptions).Method = method
 	})
 }
 
@@ -313,8 +321,18 @@ func (f *entitySource) Serve(w http.ResponseWriter, r *http.Request, opts ...Ent
 
 	if !f.IsLocal() {
 		// for non-local file, reverse-proxy the request
+		upstreamMethod := http.MethodGet
+		if r.Method == http.MethodHead {
+			upstreamMethod = http.MethodHead
+		}
+
 		expire := time.Now().Add(defaultUrlExpire)
-		u, err := f.Url(driver.WithForcePublicEndpoint(f.o.Ctx, false), WithNoInternalProxy(), WithExpire(&expire))
+		u, err := f.Url(
+			driver.WithForcePublicEndpoint(f.o.Ctx, false),
+			WithNoInternalProxy(),
+			WithExpire(&expire),
+			WithMethod(upstreamMethod),
+		)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -329,6 +347,13 @@ func (f *entitySource) Serve(w http.ResponseWriter, r *http.Request, opts ...Ent
 		start := time.Now()
 		proxy := &httputil.ReverseProxy{
 			Director: func(request *http.Request) {
+				if request.Method != upstreamMethod {
+					request.Method = upstreamMethod
+					request.Body = nil
+					request.GetBody = nil
+					request.ContentLength = 0
+					request.TransferEncoding = nil
+				}
 				request.URL.Scheme = target.Scheme
 				request.URL.Host = target.Host
 				request.URL.Path = target.Path
@@ -343,7 +368,7 @@ func (f *entitySource) Serve(w http.ResponseWriter, r *http.Request, opts ...Ent
 				response.Header.Del("Cache-Control")
 
 				// If the response is successful, decrypt the body if needed
-				if response.StatusCode >= 200 && response.StatusCode < 300 {
+				if response.StatusCode >= 200 && response.StatusCode < 300 && response.Request.Method != http.MethodHead {
 					// Parse offset from Content-Range header if present
 					offset := parseContentRangeOffset(response.Header.Get("Content-Range"))
 
@@ -644,6 +669,7 @@ func (f *entitySource) Url(ctx context.Context, opts ...EntitySourceOption) (*En
 				IsDownload:  f.o.IsDownload,
 				Speed:       f.o.SpeedLimit,
 				DisplayName: displayName,
+				Method:      f.o.Method,
 			})
 		}
 		if err != nil {
@@ -714,7 +740,12 @@ func (f *entitySource) getRsc(pos int64) (io.ReadCloser, error) {
 		} else {
 			// Generate new URL and cache it
 			expire := now.Add(defaultUrlExpire)
-			u, err := f.Url(driver.WithForcePublicEndpoint(f.o.Ctx, false), WithNoInternalProxy(), WithExpire(&expire))
+			u, err := f.Url(
+				driver.WithForcePublicEndpoint(f.o.Ctx, false),
+				WithNoInternalProxy(),
+				WithExpire(&expire),
+				WithMethod(http.MethodGet),
+			)
 			if err != nil {
 				return nil, fmt.Errorf("failed to generate download url: %w", err)
 			}

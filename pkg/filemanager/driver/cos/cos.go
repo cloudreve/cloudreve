@@ -363,6 +363,7 @@ func (handler Driver) Thumb(ctx context.Context, expire *time.Time, ext string, 
 
 	source, err := handler.signSourceURL(
 		ctx,
+		http.MethodGet,
 		e.Source(),
 		expire,
 		&urlOption{},
@@ -381,33 +382,36 @@ func (handler Driver) Thumb(ctx context.Context, expire *time.Time, ext string, 
 
 // Source 获取外链URL
 func (handler Driver) Source(ctx context.Context, e fs.Entity, args *driver.GetSourceArgs) (string, error) {
+	method := args.HTTPMethod()
 	// 添加各项设置
 	options := urlOption{}
 
-	if args.Speed > 0 {
-		// Byte 转换为 bit
-		args.Speed *= 8
+	if method != http.MethodHead {
+		if args.Speed > 0 {
+			// Byte 转换为 bit
+			args.Speed *= 8
 
-		// COS对速度值有范围限制
-		if args.Speed < 819200 {
-			args.Speed = 819200
+			// COS对速度值有范围限制
+			if args.Speed < 819200 {
+				args.Speed = 819200
+			}
+			if args.Speed > 838860800 {
+				args.Speed = 838860800
+			}
+			options.Speed = args.Speed
 		}
-		if args.Speed > 838860800 {
-			args.Speed = 838860800
+
+		if args.IsDownload {
+			encodedFilename := url.PathEscape(args.DisplayName)
+			options.ContentDescription = fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`,
+				encodedFilename, encodedFilename)
 		}
-		options.Speed = args.Speed
 	}
 
-	if args.IsDownload {
-		encodedFilename := url.PathEscape(args.DisplayName)
-		options.ContentDescription = fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`,
-			encodedFilename, encodedFilename)
-	}
-
-	return handler.signSourceURL(ctx, e.Source(), args.Expire, &options)
+	return handler.signSourceURL(ctx, method, e.Source(), args.Expire, &options)
 }
 
-func (handler Driver) signSourceURL(ctx context.Context, path string, expire *time.Time, options *urlOption) (string, error) {
+func (handler Driver) signSourceURL(ctx context.Context, method, path string, expire *time.Time, options *urlOption) (string, error) {
 	// 公有空间不需要签名
 	if !handler.policy.IsPrivate || (handler.policy.Settings.SourceAuth && handler.policy.Settings.CustomProxy) {
 		file, err := url.Parse(handler.policy.Server)
@@ -439,7 +443,11 @@ func (handler Driver) signSourceURL(ctx context.Context, path string, expire *ti
 		ttl = time.Duration(24) * time.Hour * 365 * 20
 	}
 
-	presignedURL, err := handler.client.Object.GetPresignedURL(ctx, http.MethodGet, path,
+	if method == "" {
+		method = http.MethodGet
+	}
+
+	presignedURL, err := handler.client.Object.GetPresignedURL(ctx, method, path,
 		handler.policy.AccessKey, handler.policy.SecretKey, ttl, options)
 	if err != nil {
 		return "", err
