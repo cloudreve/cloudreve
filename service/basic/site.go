@@ -1,10 +1,12 @@
 package basic
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
+	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/setting"
@@ -189,7 +191,7 @@ func (s *GetSettingService) GetSiteConfig(c *gin.Context) (*SiteConfig, error) {
 	reCaptcha := settings.ReCaptcha(c)
 	capCaptcha := settings.CapCaptcha(c)
 	appSetting := settings.AppSetting(c)
-	customNavItems := settings.CustomNavItems(c)
+	customNavItems := filterCustomNavItems(settings.CustomNavItems(c), u)
 	customHTML := settings.CustomHTML(c)
 	return &SiteConfig{
 		InstanceID:      siteBasic.ID,
@@ -209,6 +211,35 @@ func (s *GetSettingService) GetSiteConfig(c *gin.Context) (*SiteConfig, error) {
 		CustomNavItems:  customNavItems,
 		CustomHTML:      customHTML,
 	}, nil
+}
+
+func resolveUserGroupID(u *ent.User) int {
+	if u == nil {
+		return inventory.AnonymousGroupID
+	}
+	if u.Edges.Group != nil && u.Edges.Group.ID > 0 {
+		return u.Edges.Group.ID
+	}
+	if u.GroupUsers > 0 {
+		return u.GroupUsers
+	}
+	return inventory.AnonymousGroupID
+}
+
+func filterCustomNavItems(items []setting.CustomNavItem, u *ent.User) []setting.CustomNavItem {
+	if len(items) == 0 {
+		return []setting.CustomNavItem{}
+	}
+
+	groupID := resolveUserGroupID(u)
+	filtered := make([]setting.CustomNavItem, 0, len(items))
+	for _, item := range items {
+		if len(item.GroupIDs) == 0 || slices.Contains(item.GroupIDs, groupID) {
+			item.GroupIDs = nil
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
 }
 
 const (

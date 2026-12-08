@@ -214,9 +214,10 @@ type AvatarProcess struct {
 }
 
 type CustomNavItem struct {
-	Icon string `json:"icon"`
-	Name string `json:"name"`
-	URL  string `json:"url"`
+	Icon     string `json:"icon"`
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	GroupIDs []int  `json:"group_ids,omitempty"`
 }
 
 type CustomHTML struct {
