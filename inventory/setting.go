@@ -205,6 +205,11 @@ var (
 			Img:  "/static/img/viewers/excalidraw.svg",
 			Exts: []string{"excalidraw"},
 		},
+		{
+			Exts:  []string{"glb", "gltf", "fbx", "obj", "stl", "ply"},
+			Color: "#7e57c2",
+			Icon:  "model3d",
+		},
 	}
 
 	defaultFileViewers = []types.ViewerGroup{
@@ -332,6 +337,13 @@ var (
 					RequiredGroupPermission: []types.GroupPermission{
 						types.GroupPermissionArchiveTask,
 					},
+				},
+				{
+					ID:          "model3d",
+					Type:        types.ViewerTypeBuiltin,
+					DisplayName: "fileManager.model3dViewer",
+					Exts:        []string{"glb", "gltf", "fbx", "obj", "stl", "ply"},
+					MaxSize:     104857600,
 				},
 			},
 		},

@@ -611,6 +611,111 @@ var patches = []Patch{
 			return nil
 		},
 	},
+	{
+		Name:       "apply_default_model3d_viewer",
+		EndVersion: "4.20.0",
+		Func: func(l logging.Logger, client *ent.Client, ctx context.Context) error {
+			return migrateDefaultModel3DViewer(client, ctx)
+		},
+	},
+}
+
+func migrateDefaultModel3DViewer(client *ent.Client, ctx context.Context) error {
+	// 1. Add default 3D file icons if none of the 3D extensions are configured yet.
+	iconSetting, err := client.Setting.Query().Where(setting.Name("explorer_icons")).First(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to query explorer_icons setting: %w", err)
+	}
+
+	var icons []types.FileTypeIconSetting
+	if err := json.Unmarshal([]byte(iconSetting.Value), &icons); err != nil {
+		return fmt.Errorf("failed to unmarshal explorer_icons setting: %w", err)
+	}
+
+	var defaultModelIcon types.FileTypeIconSetting
+	for _, icon := range defaultIcons {
+		if icon.Icon == "model3d" {
+			defaultModelIcon = icon
+			break
+		}
+	}
+
+	iconExisted := false
+	for _, icon := range icons {
+		if icon.Icon == "model3d" {
+			iconExisted = true
+			break
+		}
+		for _, ext := range defaultModelIcon.Exts {
+			if lo.Contains(icon.Exts, ext) {
+				iconExisted = true
+				break
+			}
+		}
+		if iconExisted {
+			break
+		}
+	}
+
+	if !iconExisted && len(defaultModelIcon.Exts) > 0 {
+		icons = append(icons, defaultModelIcon)
+		newIconSetting, err := json.Marshal(icons)
+		if err != nil {
+			return fmt.Errorf("failed to marshal explorer_icons setting: %w", err)
+		}
+		if _, err := client.Setting.UpdateOne(iconSetting).SetValue(string(newIconSetting)).Save(ctx); err != nil {
+			return fmt.Errorf("failed to update explorer_icons setting: %w", err)
+		}
+	}
+
+	// 2. Add default model3d built-in viewer if not already present.
+	fileViewersSetting, err := client.Setting.Query().Where(setting.Name("file_viewers")).First(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to query file_viewers setting: %w", err)
+	}
+
+	var fileViewers []types.ViewerGroup
+	if err := json.Unmarshal([]byte(fileViewersSetting.Value), &fileViewers); err != nil {
+		return fmt.Errorf("failed to unmarshal file_viewers setting: %w", err)
+	}
+
+	viewerExisted := false
+	for _, group := range fileViewers {
+		for _, viewer := range group.Viewers {
+			if viewer.ID == "model3d" {
+				viewerExisted = true
+				break
+			}
+		}
+		if viewerExisted {
+			break
+		}
+	}
+
+	if !viewerExisted {
+		var defaultModelViewer types.Viewer
+		for _, viewer := range defaultFileViewers[0].Viewers {
+			if viewer.ID == "model3d" {
+				defaultModelViewer = viewer
+				break
+			}
+		}
+		if defaultModelViewer.ID != "" {
+			if len(fileViewers) == 0 {
+				fileViewers = append(fileViewers, types.ViewerGroup{})
+			}
+			fileViewers[0].Viewers = append(fileViewers[0].Viewers, defaultModelViewer)
+			newFileViewersSetting, err := json.Marshal(fileViewers)
+			if err != nil {
+				return fmt.Errorf("failed to marshal file_viewers setting: %w", err)
+			}
+			if _, err := client.Setting.UpdateOne(fileViewersSetting).SetValue(string(newFileViewersSetting)).Save(ctx); err != nil {
+				return fmt.Errorf("failed to update file_viewers setting: %w", err)
+			}
+		}
+	}
+
+	return nil
 }
 
 func applyPatches(l logging.Logger, client *ent.Client, ctx context.Context, requiredDbVersion string) error {
