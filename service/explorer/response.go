@@ -338,6 +338,7 @@ type Share struct {
 	IsPrivate bool   `json:"is_private,omitempty"`
 	Password  string `json:"password,omitempty"`
 	ShareView bool   `json:"share_view,omitempty"`
+	Note      string `json:"note,omitempty"`
 
 	// Only viewable if explicitly unlocked by owner
 	SourceUri string `json:"source_uri,omitempty"`
@@ -376,7 +377,10 @@ func BuildShare(ctx context.Context, s *ent.Share, base *url.URL, hasher hashid.
 
 	if requester.ID == owner.ID {
 		res.IsPrivate = s.Password != ""
-		res.ShareView = s.Props != nil && s.Props.ShareView
+		if s.Props != nil {
+			res.ShareView = s.Props.ShareView
+			res.Note = s.Props.Note
+		}
 	}
 
 	return &res

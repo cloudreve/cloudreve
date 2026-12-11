@@ -225,6 +225,8 @@ type (
 		ShareView bool `json:"share_view,omitempty"`
 		// Whether to automatically show readme file in share view
 		ShowReadMe bool `json:"show_read_me,omitempty"`
+		// Owner-private note for identifying this share link
+		Note string `json:"note,omitempty"`
 	}
 
 	OAuthClientProps struct {
